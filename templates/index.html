@@ -1,0 +1,919 @@
+<!DOCTYPE html>
+<html>
+
+<head>
+    <title>Manga Panel Cropper</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/4.0.1/socket.io.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/fabric@5.3.0/dist/fabric.min.js"></script>
+</head>
+
+<body>
+    <div id="app-container">
+        <div id="toolbar">
+            <div id="toolbar-left">
+                <h1>🎨 Panel Cropper</h1>
+                <div id="project-name-container" style="display:none;">
+                    <span style="color:#888;margin-left:10px;">→</span>
+                    <input type="text" id="project-name" placeholder="Project Name" onblur="renameProject()"
+                        onkeydown="if(event.key==='Enter'){this.blur();}">
+                </div>
+            </div>
+            <button onclick="showProjectsModal()">📂 Load Project</button>
+            <div class="upload-group">
+                <label>Files:</label>
+                <input type="file" id="upload-files" accept="image/*,.pdf,.zip" multiple>
+            </div>
+            <div class="upload-group">
+                <label>Folder:</label>
+                <input type="file" id="upload-folder" webkitdirectory>
+            </div>
+            <button onclick="uploadFiles()">📤 Upload</button>
+            <button id="detect-btn" onclick="detectPanels()" disabled>🔍 Detect</button>
+            <button id="refine-btn" onclick="refineDetections()" disabled title="Auto-sort panels (manga order) & merge aligned panels">🔧 Refine</button>
+            <button id="new-panel-btn" onclick="startDrawingPanel()" disabled>➕ New Panel</button>
+            <button id="export-btn" onclick="exportPanels()" disabled>📦 Export ZIP</button>
+        </div>
+
+        <!-- Projects Modal -->
+        <div id="projects-modal"
+            style="display:none; position:fixed; top:0; left:0; right:0; bottom:0; background:rgba(0,0,0,0.8); z-index:1000; display:none; align-items:center; justify-content:center;">
+            <div
+                style="background:#111; border:2px solid lime; padding:20px; border-radius:8px; max-width:500px; width:90%; max-height:70vh; overflow:auto;">
+                <h3 style="color:lime; margin-bottom:15px;">📂 Load Previous Project</h3>
+                <div id="projects-list"></div>
+                <button onclick="hideProjectsModal()" style="margin-top:15px;">❌ Close</button>
+            </div>
+        </div>
+
+        <!-- Confirm Delete Modal -->
+        <div id="confirm-modal"
+            style="display:none; position:fixed; top:0; left:0; right:0; bottom:0; background:rgba(0,0,0,0.9); z-index:1001; align-items:center; justify-content:center;">
+            <div style="background:#111; border:2px solid #f55; padding:25px; border-radius:8px; text-align:center;">
+                <h3 style="color:#f55; margin-bottom:15px;">⚠️ Delete Project?</h3>
+                <p id="confirm-message" style="color:#ccc; margin-bottom:20px;">This will permanently delete the
+                    project.</p>
+                <div style="display:flex; gap:15px; justify-content:center;">
+                    <button onclick="confirmDelete()" style="background:#f55; border-color:#f55; color:#000;">🗑️ Yes,
+                        Delete</button>
+                    <button onclick="hideConfirmModal()">❌ Cancel</button>
+                </div>
+            </div>
+        </div>
+
+        <div id="main-content">
+            <div id="left-sidebar">
+                <h3>📄 Pages</h3>
+                <div id="pages-list">
+                    <div class="empty-state">Upload files to begin</div>
+                </div>
+            </div>
+
+            <div id="canvas-container">
+                <div id="canvas-wrapper">
+                    <canvas id="canvas"></canvas>
+                </div>
+            </div>
+
+            <!-- Zoom Controls -->
+            <div id="zoom-controls">
+                <button onclick="zoomOut()" title="Zoom Out">➖</button>
+                <input type="range" id="zoom-slider" min="50" max="300" value="100"
+                    oninput="setZoomFromSlider(this.value)">
+                <button onclick="zoomIn()" title="Zoom In">➕</button>
+                <span id="zoom-label">100%</span>
+            </div>
+
+            <div id="right-sidebar">
+                <h3>🔲 Panels</h3>
+                <div id="panels-list">
+                    <div class="empty-state">No panels</div>
+                </div>
+                <div id="deleted-section" style="display:none;">
+                    <h4 style="margin-top:15px;color:#f55;">🗑️ Deleted</h4>
+                    <div id="deleted-list"></div>
+                </div>
+            </div>
+        </div>
+
+        <div id="terminal" class="terminal-expanded">
+            <div id="terminal-header" onclick="toggleTerminal()">
+                <h4>📟 Log</h4>
+                <span id="terminal-toggle">▼</span>
+            </div>
+            <div id="log"></div>
+        </div>
+    </div>
+
+    <script>
+        const socket = io();
+        let canvas, currentProjectId, currentPage, panels = [], deletedPanels = [];
+        let isDrawingMode = false, drawRect = null, drawStart = null;
+
+        window.onload = function () {
+            canvas = new fabric.Canvas('canvas', { selection: true });
+            canvas.setWidth(800);
+            canvas.setHeight(600);
+
+            // Auto-save on panel modification
+            canvas.on('object:modified', function (e) {
+                if (e.target && e.target.panelId) {
+                    savePanel(e.target);
+                }
+            });
+
+            // Drawing new panel
+            canvas.on('mouse:down', function (o) {
+                if (!isDrawingMode) return;
+                const pointer = canvas.getPointer(o.e);
+                drawStart = { x: pointer.x, y: pointer.y };
+                drawRect = new fabric.Rect({
+                    left: drawStart.x,
+                    top: drawStart.y,
+                    width: 0,
+                    height: 0,
+                    fill: 'rgba(0,255,255,0.2)',
+                    stroke: 'cyan',
+                    strokeWidth: 2,
+                    selectable: false
+                });
+                canvas.add(drawRect);
+            });
+
+            canvas.on('mouse:move', function (o) {
+                if (!isDrawingMode || !drawRect) return;
+                const pointer = canvas.getPointer(o.e);
+                const w = pointer.x - drawStart.x;
+                const h = pointer.y - drawStart.y;
+                drawRect.set({
+                    left: w > 0 ? drawStart.x : pointer.x,
+                    top: h > 0 ? drawStart.y : pointer.y,
+                    width: Math.abs(w),
+                    height: Math.abs(h)
+                });
+                canvas.renderAll();
+            });
+
+            canvas.on('mouse:up', function (o) {
+                if (!isDrawingMode || !drawRect) return;
+                if (drawRect.width > 10 && drawRect.height > 10) {
+                    addNewPanel(drawRect);
+                } else {
+                    canvas.remove(drawRect);
+                }
+                drawRect = null;
+                drawStart = null;
+                stopDrawingMode();
+            });
+
+            // Highlight panel in sidebar when hovering on canvas
+            canvas.on('mouse:over', function (o) {
+                if (o.target && o.target.panelId) {
+                    highlightPanelItem(o.target.panelId, true);
+                }
+            });
+
+            canvas.on('mouse:out', function (o) {
+                if (o.target && o.target.panelId) {
+                    highlightPanelItem(o.target.panelId, false);
+                }
+            });
+
+            log('Ready. Upload images to start.');
+        };
+
+        function log(msg) {
+            const el = document.getElementById('log');
+            el.innerHTML += `<p>> ${msg}</p>`;
+            el.scrollTop = el.scrollHeight;
+        }
+
+        function startDrawingPanel() {
+            if (!currentPage) { log('Select a page first'); return; }
+            isDrawingMode = true;
+            canvas.defaultCursor = 'crosshair';
+            canvas.hoverCursor = 'crosshair';
+            document.getElementById('new-panel-btn').textContent = '✏️ Drawing...';
+            log('Draw a rectangle on the canvas');
+        }
+
+        function stopDrawingMode() {
+            isDrawingMode = false;
+            canvas.defaultCursor = 'default';
+            canvas.hoverCursor = 'move';
+            document.getElementById('new-panel-btn').textContent = '➕ New Panel';
+        }
+
+        function addNewPanel(rect) {
+            const box = [
+                Math.round(rect.left),
+                Math.round(rect.top),
+                Math.round(rect.left + rect.width),
+                Math.round(rect.top + rect.height)
+            ];
+
+            fetch('/add_panel', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    project_id: currentProjectId,
+                    page: currentPage,
+                    box: box
+                })
+            }).then(r => r.json()).then(data => {
+                canvas.remove(rect);
+                const newP = data.panel;
+                panels.push(newP);
+
+                const newRect = createPanelRect(newP, panels.length - 1);
+                canvas.add(newRect);
+                canvas.renderAll();
+                updatePanelsList();
+                log('New panel added');
+            }).catch(e => log('Error: ' + e.message));
+        }
+
+        function createPanelRect(p, idx) {
+            return new fabric.Rect({
+                left: p.box[0],
+                top: p.box[1],
+                width: p.box[2] - p.box[0],
+                height: p.box[3] - p.box[1],
+                fill: 'rgba(0,255,0,0.15)',
+                stroke: 'lime',
+                strokeWidth: 2,
+                cornerColor: 'white',
+                cornerStrokeColor: 'lime',
+                cornerSize: 10,
+                transparentCorners: false,
+                borderColor: 'lime',
+                borderScaleFactor: 2,
+                padding: 0,
+                // Enable all controls for edge resizing
+                hasBorders: true,
+                hasControls: true,
+                lockRotation: true,
+                // Custom controls for edge dragging
+                setControlsVisibility: {
+                    mtr: false // hide rotation
+                },
+                panelId: p.id,
+                panelIndex: idx
+            });
+        }
+
+        socket.on('detection_done', (data) => {
+            if (data.project_id === currentProjectId) {
+                log(`Detection done! ${data.total_panels} panels found.`);
+                document.getElementById('detect-btn').disabled = false;
+                document.getElementById('detect-btn').textContent = '🔍 Detect';
+                document.getElementById('refine-btn').disabled = false;
+                document.getElementById('export-btn').disabled = false;
+                if (currentPage) loadPage(currentPage);
+            }
+        });
+
+        function uploadFiles() {
+            const filesInput = document.getElementById('upload-files');
+            const folderInput = document.getElementById('upload-folder');
+            const formData = new FormData();
+            let count = 0;
+
+            if (filesInput.files.length > 0) {
+                if (filesInput.files.length === 1) {
+                    formData.append('file', filesInput.files[0]);
+                } else {
+                    for (let f of filesInput.files) formData.append('files', f);
+                }
+                count = filesInput.files.length;
+            } else if (folderInput.files.length > 0) {
+                for (let f of folderInput.files) formData.append('files', f);
+                count = folderInput.files.length;
+            }
+
+            if (count === 0) { log('No files selected'); return; }
+            log(`Uploading ${count} file(s)...`);
+
+            fetch('/upload', { method: 'POST', body: formData })
+                .then(r => r.json())
+                .then(data => {
+                    currentProjectId = data.project_id;
+                    deletedPanels = [];
+                    setProjectName(data.project_id.slice(0, 8));
+                    log(`Uploaded ${data.page_count} pages.`);
+                    loadPagesList(data.pages);
+                    document.getElementById('detect-btn').disabled = false;
+                    document.getElementById('refine-btn').disabled = false;
+                    document.getElementById('new-panel-btn').disabled = false;
+                    filesInput.value = '';
+                    folderInput.value = '';
+                })
+                .catch(e => log('Upload error: ' + e.message));
+        }
+
+        function loadPagesList(pages) {
+            const el = document.getElementById('pages-list');
+            el.innerHTML = '';
+            if (!pages.length) { el.innerHTML = '<div class="empty-state">No pages</div>'; return; }
+
+            pages.forEach((page, i) => {
+                const div = document.createElement('div');
+                div.className = 'page-item';
+                div.innerHTML = `
+                    <img src="/static/${page}" alt="Page ${i + 1}" class="page-thumbnail">
+                    <span class="page-name">${i + 1}. ${page.split('/').pop()}</span>
+                `;
+                div.onclick = () => {
+                    document.querySelectorAll('.page-item').forEach(x => x.classList.remove('active'));
+                    div.classList.add('active');
+                    loadPage(page);
+                };
+                el.appendChild(div);
+            });
+        }
+
+        function loadPage(page) {
+            currentPage = page;
+            deletedPanels = [];
+            log(`Loading ${page.split('/').pop()}...`);
+
+            fetch(`/get_detections/${currentProjectId}/${page}`)
+                .then(r => r.json())
+                .then(dets => {
+                    panels = dets;
+                    const imgUrl = '/static/' + page;
+
+                    fabric.Image.fromURL(imgUrl, function (img) {
+                        canvas.clear();
+                        img.set({ selectable: false, evented: false });
+
+                        // Store original dimensions for zoom
+                        originalWidth = img.width;
+                        originalHeight = img.height;
+
+                        canvas.setWidth(img.width);
+                        canvas.setHeight(img.height);
+                        canvas.setViewportTransform([1, 0, 0, 1, 0, 0]); // Reset transform
+                        canvas.add(img);
+
+                        panels.forEach((p, idx) => {
+                            const rect = createPanelRect(p, idx);
+                            canvas.add(rect);
+                        });
+
+                        canvas.renderAll();
+                        updatePanelsList();
+                        updateDeletedList();
+
+                        // Calculate base zoom to fit image within container
+                        calculateBaseZoom();
+
+                        // Apply 100% relative zoom (which equals baseZoom)
+                        applyZoom(1);
+
+                        log(`Loaded ${panels.length} panels`);
+                    }, { crossOrigin: 'anonymous' });
+                })
+                .catch(e => log('Error: ' + e.message));
+        }
+
+        function calculateBaseZoom() {
+            const container = document.getElementById('canvas-container');
+            const padding = 20; // 20px padding on each side
+
+            // Get available space (container dimensions minus padding)
+            const availableWidth = container.clientWidth - (padding * 2);
+            const availableHeight = container.clientHeight - (padding * 2);
+
+            // Calculate zoom ratios to fit width and height
+            const zoomToFitWidth = availableWidth / originalWidth;
+            const zoomToFitHeight = availableHeight / originalHeight;
+
+            // Use the smaller ratio to ensure entire image fits
+            baseZoom = Math.min(zoomToFitWidth, zoomToFitHeight);
+
+            // Clamp to reasonable limits
+            baseZoom = Math.max(0.01, Math.min(5, baseZoom));
+        }
+
+        function updatePanelsList() {
+            const el = document.getElementById('panels-list');
+            el.innerHTML = '';
+            if (!panels.length) { el.innerHTML = '<div class="empty-state">No panels</div>'; return; }
+
+            panels.forEach((p, i) => {
+                const div = document.createElement('div');
+                div.className = 'panel-item';
+                div.setAttribute('data-panel-id', p.id);
+                div.setAttribute('data-panel-index', i);
+                div.setAttribute('draggable', 'true');
+                div.innerHTML = `
+            <span class="drag-handle">⋮⋮</span>
+            <span class="panel-label">Panel ${i + 1}</span>
+            <div class="btn-group">
+                <button onclick="event.stopPropagation(); focusPanel('${p.id}')" title="Focus">👁️</button>
+                <button onclick="event.stopPropagation(); deletePanel('${p.id}')" title="Delete">🗑️</button>
+            </div>
+        `;
+                // Drag events
+                div.ondragstart = (e) => {
+                    e.dataTransfer.setData('text/plain', i.toString());
+                    div.classList.add('dragging');
+                };
+                div.ondragend = () => {
+                    div.classList.remove('dragging');
+                    document.querySelectorAll('.panel-item').forEach(el => el.classList.remove('drag-over'));
+                };
+                div.ondragover = (e) => {
+                    e.preventDefault();
+                    div.classList.add('drag-over');
+                };
+                div.ondragleave = () => {
+                    div.classList.remove('drag-over');
+                };
+                div.ondrop = (e) => {
+                    e.preventDefault();
+                    const fromIndex = parseInt(e.dataTransfer.getData('text/plain'));
+                    const toIndex = parseInt(div.getAttribute('data-panel-index'));
+                    if (fromIndex !== toIndex) {
+                        reorderPanels(fromIndex, toIndex);
+                    }
+                    div.classList.remove('drag-over');
+                };
+
+                div.onmouseenter = () => highlightPanel(p.id, 'red', 'rgba(255,0,0,0.2)');
+                div.onmouseleave = () => highlightPanel(p.id, 'lime', 'rgba(0,255,0,0.15)');
+                el.appendChild(div);
+            });
+        }
+
+        function reorderPanels(fromIndex, toIndex) {
+            // Move panel in array
+            const [movedPanel] = panels.splice(fromIndex, 1);
+            panels.splice(toIndex, 0, movedPanel);
+
+            // Update UI
+            updatePanelsList();
+
+            // Save new order to backend
+            savePanelOrder();
+
+            log(`Panel moved from position ${fromIndex + 1} to ${toIndex + 1}`);
+        }
+
+        function savePanelOrder() {
+            if (!currentProjectId || !currentPage) return;
+
+            fetch('/reorder_panels', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    project_id: currentProjectId,
+                    page: currentPage,
+                    panel_ids: panels.map(p => p.id)
+                })
+            }).catch(e => log('Reorder save error: ' + e.message));
+        }
+
+        function highlightPanelItem(panelId, highlight) {
+            const item = document.querySelector(`.panel-item[data-panel-id="${panelId}"]`);
+            if (item) {
+                if (highlight) {
+                    item.classList.add('canvas-hover');
+                    // Also highlight on canvas
+                    highlightPanel(panelId, 'red', 'rgba(255,0,0,0.2)');
+                } else {
+                    item.classList.remove('canvas-hover');
+                    highlightPanel(panelId, 'lime', 'rgba(0,255,0,0.15)');
+                }
+            }
+        }
+
+        function updateDeletedList() {
+            const section = document.getElementById('deleted-section');
+            const el = document.getElementById('deleted-list');
+
+            if (!deletedPanels.length) {
+                section.style.display = 'none';
+                return;
+            }
+
+            section.style.display = 'block';
+            el.innerHTML = '';
+
+            deletedPanels.forEach((p, i) => {
+                const div = document.createElement('div');
+                div.className = 'panel-item deleted';
+                div.innerHTML = `
+            <span style="color:#888;">Panel (deleted)</span>
+            <button onclick="restorePanel(${i})" title="Restore">♻️</button>
+        `;
+                el.appendChild(div);
+            });
+        }
+
+        function highlightPanel(id, strokeColor, fillColor) {
+            canvas.getObjects().forEach(o => {
+                if (o.panelId === id) {
+                    o.set('stroke', strokeColor);
+                    o.set('fill', fillColor);
+                }
+            });
+            canvas.renderAll();
+        }
+
+        function focusPanel(id) {
+            canvas.getObjects().forEach(o => {
+                if (o.panelId === id) {
+                    canvas.setActiveObject(o);
+                    canvas.renderAll();
+                }
+            });
+        }
+
+        function savePanel(obj) {
+            const box = [
+                Math.round(obj.left),
+                Math.round(obj.top),
+                Math.round(obj.left + obj.width * obj.scaleX),
+                Math.round(obj.top + obj.height * obj.scaleY)
+            ];
+
+            fetch('/update_panel', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    project_id: currentProjectId,
+                    page: currentPage,
+                    panel_id: obj.panelId,
+                    box: box
+                })
+            }).then(r => r.json()).then(() => {
+                log(`Panel saved`);
+                const idx = panels.findIndex(p => p.id === obj.panelId);
+                if (idx >= 0) panels[idx].box = box;
+            }).catch(e => log('Save error: ' + e.message));
+        }
+
+        function deletePanel(id) {
+            // Store for restore
+            const panel = panels.find(p => p.id === id);
+            if (panel) deletedPanels.push({ ...panel });
+
+            fetch('/delete_panel', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    project_id: currentProjectId,
+                    page: currentPage,
+                    panel_id: id
+                })
+            }).then(r => r.json()).then(() => {
+                canvas.getObjects().forEach(o => {
+                    if (o.panelId === id) canvas.remove(o);
+                });
+                panels = panels.filter(p => p.id !== id);
+                updatePanelsList();
+                updateDeletedList();
+                log('Panel deleted (can restore)');
+            }).catch(e => log('Delete error: ' + e.message));
+        }
+
+        function restorePanel(idx) {
+            const panel = deletedPanels[idx];
+            if (!panel) return;
+
+            fetch('/add_panel', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    project_id: currentProjectId,
+                    page: currentPage,
+                    box: panel.box
+                })
+            }).then(r => r.json()).then(data => {
+                const newP = data.panel;
+                panels.push(newP);
+
+                const rect = createPanelRect(newP, panels.length - 1);
+                canvas.add(rect);
+                canvas.renderAll();
+
+                deletedPanels.splice(idx, 1);
+                updatePanelsList();
+                updateDeletedList();
+                log('Panel restored');
+            }).catch(e => log('Restore error: ' + e.message));
+        }
+
+        function detectPanels() {
+            if (!currentProjectId) { log('Upload files first'); return; }
+
+            log('Starting detection...');
+            document.getElementById('detect-btn').disabled = true;
+            document.getElementById('detect-btn').textContent = '⏳ Detecting...';
+
+            fetch(`/detect/${currentProjectId}`, { method: 'POST' })
+                .then(r => r.json())
+                .then(() => log('Detection in progress...'))
+                .catch(e => {
+                    log('Error: ' + e.message);
+                    document.getElementById('detect-btn').disabled = false;
+                    document.getElementById('detect-btn').textContent = '🔍 Detect';
+                });
+        }
+
+        function refineDetections() {
+            if (!currentProjectId) { log('No project loaded'); return; }
+
+            log('Refining detections — sorting & merging panels...');
+            const btn = document.getElementById('refine-btn');
+            btn.disabled = true;
+            btn.textContent = '⏳ Refining...';
+
+            fetch(`/refine_detections/${currentProjectId}`, { method: 'POST' })
+                .then(r => r.json())
+                .then(data => {
+                    btn.disabled = false;
+                    btn.textContent = '🔧 Refine';
+                    if (data.success) {
+                        log(`Refinement done! ${data.merged} panel(s) merged, ${data.total_panels} total panels sorted.`);
+                        // Reload current page to reflect changes
+                        if (currentPage) loadPage(currentPage);
+                    } else {
+                        log('Refinement error: ' + (data.error || 'Unknown error'));
+                    }
+                })
+                .catch(e => {
+                    btn.disabled = false;
+                    btn.textContent = '🔧 Refine';
+                    log('Refine error: ' + e.message);
+                });
+        }
+
+        function exportPanels() {
+            if (!currentProjectId) { log('No project'); return; }
+
+            log('Exporting panels...');
+
+            fetch(`/export/${currentProjectId}`, { method: 'POST' })
+                .then(r => r.blob())
+                .then(blob => {
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = `panels_${currentProjectId.slice(0, 8)}.zip`;
+                    a.click();
+                    URL.revokeObjectURL(url);
+                    log('Export downloaded!');
+                })
+                .catch(e => log('Export error: ' + e.message));
+        }
+
+        let zoom = 1;           // Relative zoom (1 = 100% = fit to container)
+        let baseZoom = 1;       // The actual scale factor to fit image in container
+        let originalWidth = 800;
+        let originalHeight = 600;
+
+        // Only zoom with Ctrl+wheel, otherwise allow normal scrolling/panning
+        document.getElementById('canvas-container').addEventListener('wheel', (e) => {
+            if (e.ctrlKey) {
+                e.preventDefault();
+                const delta = e.deltaY < 0 ? 0.1 : -0.1;
+                applyZoom(zoom + delta);
+            }
+            // If Ctrl is not pressed, allow default scroll behavior
+        });
+
+        function applyZoom(newRelativeZoom) {
+            // Relative zoom: 0.5 = 50%, 1 = 100% (fit), 2 = 200%
+            newRelativeZoom = Math.max(0.5, Math.min(3, newRelativeZoom));
+            zoom = newRelativeZoom;
+
+            // Actual scale = baseZoom * relative zoom
+            const actualScale = baseZoom * zoom;
+
+            // Apply viewport transform
+            canvas.setViewportTransform([actualScale, 0, 0, actualScale, 0, 0]);
+
+            // Resize canvas to match zoomed dimensions
+            canvas.setWidth(originalWidth * actualScale);
+            canvas.setHeight(originalHeight * actualScale);
+
+            canvas.renderAll();
+            updateZoomUI();
+        }
+
+        function updateZoomUI() {
+            const percent = Math.round(zoom * 100);
+            document.getElementById('zoom-slider').value = percent;
+            document.getElementById('zoom-label').textContent = percent + '%';
+        }
+
+        function zoomIn() {
+            applyZoom(zoom + 0.1);
+        }
+
+        function zoomOut() {
+            applyZoom(zoom - 0.1);
+        }
+
+        function setZoomFromSlider(value) {
+            applyZoom(value / 100);
+        }
+
+        // Terminal toggle
+        function toggleTerminal() {
+            const terminal = document.getElementById('terminal');
+            const toggle = document.getElementById('terminal-toggle');
+            const mainContent = document.getElementById('main-content');
+
+            if (terminal.classList.contains('terminal-expanded')) {
+                terminal.classList.remove('terminal-expanded');
+                terminal.classList.add('terminal-collapsed');
+                toggle.textContent = '▲';
+                mainContent.style.marginBottom = '35px';
+            } else {
+                terminal.classList.remove('terminal-collapsed');
+                terminal.classList.add('terminal-expanded');
+                toggle.textContent = '▼';
+                mainContent.style.marginBottom = '150px';
+            }
+            updateZoomControlsPosition();
+        }
+
+        function updateZoomControlsPosition() {
+            const terminal = document.getElementById('terminal');
+            const zoomControls = document.getElementById('zoom-controls');
+            if (terminal.classList.contains('terminal-collapsed')) {
+                zoomControls.style.bottom = '45px';
+            } else {
+                zoomControls.style.bottom = '160px';
+            }
+        }
+
+        function centerCanvas() {
+            const container = document.getElementById('canvas-container');
+            const canvasWrapper = document.getElementById('canvas-wrapper');
+
+            // Scroll to center of canvas
+            setTimeout(() => {
+                const scrollLeft = (canvasWrapper.offsetWidth - container.clientWidth) / 2;
+                const scrollTop = (canvasWrapper.offsetHeight - container.clientHeight) / 2;
+
+                if (scrollLeft > 0) container.scrollLeft = scrollLeft;
+                if (scrollTop > 0) container.scrollTop = scrollTop;
+            }, 100);
+        }
+
+        // Projects Modal Functions
+        let projectToDelete = null;
+        let currentProjectName = '';
+
+        function showProjectsModal() {
+            const modal = document.getElementById('projects-modal');
+            modal.style.display = 'flex';
+
+            fetch('/projects')
+                .then(r => r.json())
+                .then(projectsList => {
+                    const el = document.getElementById('projects-list');
+                    if (!projectsList.length) {
+                        el.innerHTML = '<p style="color:#888;">No saved projects found</p>';
+                        return;
+                    }
+                    el.innerHTML = '';
+                    projectsList.forEach(p => {
+                        const div = document.createElement('div');
+                        div.style.cssText = 'padding:10px; margin:5px 0; border:1px solid #333; border-radius:4px; display:flex; justify-content:space-between; align-items:center;';
+                        div.innerHTML = `
+                            <div style="cursor:pointer; flex:1;" onclick="loadExistingProject('${p.id}')">
+                                <span style="color:lime;">${p.name || p.id.slice(0, 8)}</span>
+                                <span style="color:#666; margin-left:5px; font-size:10px;">(${p.id.slice(0, 6)})</span>
+                                <span style="color:#888; margin-left:10px;">${p.page_count} pages</span>
+                                ${p.detected ? '<span style="color:#0f0; margin-left:10px;">✓</span>' : '<span style="color:#f80; margin-left:10px;">○</span>'}
+                            </div>
+                            <button onclick="event.stopPropagation(); showDeleteConfirm('${p.id}', '${p.name || p.id.slice(0, 8)}')" 
+                                style="padding:4px 8px; font-size:12px;" title="Delete Project">🗑️</button>
+                        `;
+                        div.onmouseenter = () => div.style.borderColor = 'lime';
+                        div.onmouseleave = () => div.style.borderColor = '#333';
+                        el.appendChild(div);
+                    });
+                })
+                .catch(e => log('Error loading projects: ' + e.message));
+        }
+
+        function hideProjectsModal() {
+            document.getElementById('projects-modal').style.display = 'none';
+        }
+
+        function showDeleteConfirm(projectId, projectName) {
+            projectToDelete = projectId;
+            document.getElementById('confirm-message').textContent =
+                `Delete "${projectName}"? This will permanently remove all files.`;
+            document.getElementById('confirm-modal').style.display = 'flex';
+        }
+
+        function hideConfirmModal() {
+            document.getElementById('confirm-modal').style.display = 'none';
+            projectToDelete = null;
+        }
+
+        function confirmDelete() {
+            if (!projectToDelete) return;
+
+            fetch(`/delete_project/${projectToDelete}`, { method: 'DELETE' })
+                .then(r => r.json())
+                .then(data => {
+                    if (data.success) {
+                        log('Project deleted successfully');
+                        // If we deleted the current project, clear the UI
+                        if (projectToDelete === currentProjectId) {
+                            currentProjectId = null;
+                            currentProjectName = '';
+                            document.getElementById('project-name-container').style.display = 'none';
+                            document.getElementById('pages-list').innerHTML = '<div class="empty-state">Upload files to begin</div>';
+                            document.getElementById('panels-list').innerHTML = '<div class="empty-state">No panels</div>';
+                            canvas.clear();
+                        }
+                        hideConfirmModal();
+                        showProjectsModal(); // Refresh the list
+                    } else {
+                        log('Error: ' + (data.error || 'Failed to delete'));
+                        hideConfirmModal();
+                    }
+                })
+                .catch(e => {
+                    log('Delete error: ' + e.message);
+                    hideConfirmModal();
+                });
+        }
+
+        function setProjectName(name) {
+            currentProjectName = name;
+            const container = document.getElementById('project-name-container');
+            const input = document.getElementById('project-name');
+            container.style.display = 'flex';
+            input.value = name;
+        }
+
+        function renameProject() {
+            const input = document.getElementById('project-name');
+            const newName = input.value.trim();
+
+            if (!currentProjectId || !newName || newName === currentProjectName) return;
+
+            fetch('/rename_project', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    project_id: currentProjectId,
+                    name: newName
+                })
+            })
+                .then(r => r.json())
+                .then(data => {
+                    if (data.success) {
+                        currentProjectName = newName;
+                        log(`Project renamed to "${newName}"`);
+                    } else {
+                        log('Rename error: ' + (data.error || 'Failed'));
+                        input.value = currentProjectName; // Revert
+                    }
+                })
+                .catch(e => {
+                    log('Rename error: ' + e.message);
+                    input.value = currentProjectName; // Revert
+                });
+        }
+
+        function loadExistingProject(projectId) {
+            hideProjectsModal();
+            log(`Loading project ${projectId.slice(0, 8)}...`);
+
+            fetch(`/load_project/${projectId}`)
+                .then(r => r.json())
+                .then(data => {
+                    if (data.error) {
+                        log('Error: ' + data.error);
+                        return;
+                    }
+                    currentProjectId = data.project_id;
+                    deletedPanels = [];
+                    setProjectName(data.name || data.project_id.slice(0, 8));
+                    loadPagesList(data.pages);
+                    document.getElementById('detect-btn').disabled = false;
+                    document.getElementById('new-panel-btn').disabled = false;
+                    if (data.detected) {
+                        document.getElementById('refine-btn').disabled = false;
+                        document.getElementById('export-btn').disabled = false;
+                    }
+                    log(`Loaded project with ${data.page_count} pages`);
+                })
+                .catch(e => log('Load error: ' + e.message));
+        }
+    </script>
+</body>
+
+</html>

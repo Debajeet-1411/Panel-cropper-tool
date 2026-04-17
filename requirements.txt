@@ -1,0 +1,6 @@
+flask
+flask-socketio
+ultralytics
+pdf2image
+pillow
+eventlet
